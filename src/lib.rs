@@ -1,557 +1,523 @@
-//! Explicit numeric type conversion.
+//! Explicit numeric type conversions.
 
-/// Blanket trait that imports all traits in this crate.
-///
-/// Improves syntax ergonomics by allowing the syntax `foo.bar::<T>()`.
-pub trait Xias {
-    /// Convert between signed and unsigned types of the same integer,
-    /// assuming that the value is homogeneous over the conversion.
-    ///
-    /// # Panics
-    /// Panics if the value is out of range after conversion.
-    fn homosign<T>(self) -> T
-    where
-        Self: Homosign<T>,
-    {
-        Homosign::homosign(self)
-    }
+#![no_std]
 
-    /// Downscale the precision of a floating point value.
-    ///
-    /// # Panics
-    /// Panics if the value is infinite after conversion.
-    fn lossy_float<T>(self) -> T
-    where
-        Self: LossyFloat<T>,
-    {
-        LossyFloat::lossy_float(self)
-    }
+use core::any::type_name;
+use core::fmt;
 
-    /// Reduce the size of an integer,
-    /// assuming that the value is within the range of the new type.
-    ///
-    /// # Panics
-    /// Panics if the value is out of range after conversion.
-    fn small_int<T>(self) -> T
-    where
-        Self: SmallInt<T>,
-    {
-        SmallInt::small_int(self)
-    }
-
-    /// Converts an integer to a floating point value,
-    /// assuming that the value can be losslessly represented in the new type.
-    ///
-    /// # Panics
-    /// Panics if the value is infinite after conversion.
-    fn small_float<T>(self) -> T
-    where
-        Self: SmallFloat<T>,
-    {
-        SmallFloat::small_float(self)
-    }
-
-    /// Converts a floating point value to an integer
-    /// by calling the [`f32::trunc`]/[`f64::trunc`] method.
-    ///
-    /// # Panics
-    /// Panics if the truncated integer is not in the range of the output type.
-    fn trunc_int<T>(self) -> T
-    where
-        Self: TruncInt<T>,
-    {
-        TruncInt::trunc_int(self)
-    }
-}
-
-macro_rules! impl_xias {
-    ($($t:ty)*) => {
-        $(
-            impl Xias for $t {}
-        )*
-    }
-}
-
-impl_xias! {
-    u8 u16 u32 u64 u128 usize
-    i8 i16 i32 i64 i128 isize
-    f32 f64
-}
-
-/// See [`Xias::homosign`].
-pub trait Homosign<T>: Sized {
-    /// See [`Xias::homosign`].
-    fn homosign(self) -> T;
-}
-
-macro_rules! impl_homosign {
-    ($unsigned:ty, $signed:ty) => {
-        impl Homosign<$signed> for $unsigned {
-            fn homosign(self) -> $signed {
-                debug_assert!(
-                    self <= <$unsigned>::MAX / 2,
-                    "{:?} is not homogeneous over signs",
-                    self
-                );
-
-                self as $signed
-            }
+macro_rules! define {
+    (
+        $($name:ident $Pascal:ident $body:tt)*
+    ) => {
+        /// Extension trait for xias methods.
+        pub trait Xias: Sized + Copy + fmt::Debug {
+            $(method_sigs!($name $Pascal $body);)*
         }
 
-        impl Homosign<$unsigned> for $signed {
-            fn homosign(self) -> $unsigned {
-                debug_assert!(self >= 0, "{:?} is not homogeneous over signs", self);
+        $(pair_trait!($name $Pascal $body);)*
 
-                self as $unsigned
+        impl_xias! {
+            u8 u16 u32 u64 u128 usize
+            i8 i16 i32 i64 i128 isize
+            f32 f64
+        }
+    }
+}
+
+macro_rules! method_sigs {
+    ($snake:ident $Pascal:ident {
+        $doc:literal, $prereq:literal;
+        $conversions:tt
+        |$validate_pat:ident| $validate_block:tt
+        |$convert_pat:ident| $convert_block:tt
+        remediations {
+            $($(#[doc = $remediate_doc:literal])* $remediate_name:ident: |$remediate_pat:ident| $remediate_block:tt)*
+        }
+        $(special_trait_items $special_trait_items:ident;)?
+        $(special_impl_items $special_impl_items:ident;)?
+        $(before_monomorphize $before_monomorphize:tt)?
+    }) => {
+        pastey::paste! {
+            #[doc = $doc]
+            ///
+            /// Returns `None` if the prerequisite is not satisfied.
+            ///
+            /// # Prerequisites
+            #[doc = $prereq]
+            #[inline]
+            fn [< checked_ $snake >]<T>(self) -> Option<T>
+            where
+                Self: $Pascal<T>,
+            {
+                const { $(invoke_block!(Self, T, $before_monomorphize);)? }
+                self.validate().then(|| self.convert())
+            }
+
+            #[doc = $doc]
+            /// Panics when the prerequisite is not satisfied.
+            ///
+            /// # Prerequisites
+            #[doc = $prereq]
+            ///
+            /// # Panics
+            /// **Always** panics when the prerequisite is not satisfied.
+            #[inline]
+            fn [< strict_ $snake >]<T>(self) -> T
+            where
+                Self: $Pascal<T>,
+            {
+                const { $(invoke_block!(Self, T, $before_monomorphize);)? }
+                if !self.validate() {
+                    panic!(
+                        "{} prerequisites not satisfied on {:?} during conversion from {} to {}: {}",
+                        stringify!($snake), self, type_name::<Self>(), type_name::<T>(), $prereq,
+                    )
+                }
+                self.convert()
+            }
+
+            #[doc = $doc]
+            /// The behavior when the prerequisite is unsatisfied is **unspecified**.
+            ///
+            /// # Prerequisites
+            #[doc = $prereq]
+            ///
+            /// # Panics
+            /// Panics when `debug_assertions` is enabled and the prerequisite is not satisfied.
+            #[inline]
+            fn $snake<T>(self) -> T
+            where
+                Self: $Pascal<T>,
+            {
+                const { $(invoke_block!(Self, T, $before_monomorphize);)? }
+                #[cfg(debug_assertions)] {
+                    if !self.validate() {
+                        panic!(
+                            "{} prerequisites not satisfied on {:?} during conversion from {} to {}: {}",
+                            stringify!($snake), self, type_name::<Self>(), type_name::<T>(), $prereq,
+                        )
+                    }
+                }
+                self.convert()
+            }
+
+            $(remediate_sig!(
+                $Pascal, $remediate_name,
+                $doc, ($($remediate_doc)*),
+                $remediate_pat, $remediate_block
+            );)*
+        }
+    }
+}
+
+macro_rules! remediate_sig {
+    ($Pascal:ident, $name:ident, $base_doc:literal, ($($docs:literal)*), $pat:ident, $block:tt) => {
+        #[doc = $base_doc]
+        $(#[doc = $docs])*
+        fn $name<T>(self) -> T
+        where
+            Self: $Pascal<T>,
+        {
+            if self.validate() {
+                self.convert()
+            } else {
+                pastey::paste! {
+                    self.[< remediation_ $name >]().convert()
+                }
             }
         }
     };
 }
 
-impl_homosign!(u8, i8);
-impl_homosign!(u16, i16);
-impl_homosign!(u32, i32);
-impl_homosign!(u64, i64);
-impl_homosign!(u128, i128);
-impl_homosign!(usize, isize);
-
-/// See [`Xias::lossy_float`].
-pub trait LossyFloat<T>: Sized {
-    /// See [`Xias::lossy_float`].
-    fn lossy_float(self) -> T;
-}
-
-impl LossyFloat<f32> for f64 {
-    fn lossy_float(self) -> f32 {
-        debug_assert!(
-            self <= f32::MAX.into(),
-            "{:?} will become infinite in f32",
-            self
-        );
-        debug_assert!(
-            self >= f32::MIN.into(),
-            "{:?} will become infinite in f32",
-            self
-        );
-
-        self as f32
-    }
-}
-
-/// See [`Xias::small_int`].
-pub trait SmallInt<T>: Sized {
-    /// See [`Xias::small_int`].
-    fn small_int(self) -> T;
-}
-
-macro_rules! impl_small_int {
-    ($from:ty; $($to:ty),*) => {
-        $(
-            impl SmallInt<$to> for $from {
-                fn small_int(self) -> $to {
-                    debug_assert!(self >= <$to>::MIN as $from, "{:?} is too small to fit into {}", self, stringify!($to));
-                    debug_assert!(self <= <$to>::MAX as $from, "{:?} is too large to fit into {}", self, stringify!($to));
-
-                    self as $to
-                }
-            }
-        )*
-    };
-}
-
-impl_small_int!(u8; u8, usize);
-impl_small_int!(u16; u16, u8, usize);
-impl_small_int!(u32; u32, u16, u8, usize);
-impl_small_int!(u64; u64, u32, u16, u8, usize);
-impl_small_int!(u128; u128, u64, u32, u16, u8, usize);
-impl_small_int!(usize; u128, u64, u32, u16, u8, usize);
-
-impl_small_int!(i8; i8, isize);
-impl_small_int!(i16; i16, i8, isize);
-impl_small_int!(i32; i32, i16, i8, isize);
-impl_small_int!(i64; i64, i32, i16, i8, isize);
-impl_small_int!(i128; i128, i64, i32, i16, i8, isize);
-impl_small_int!(isize; i128, i64, i32, i16, i8, isize);
-
-/// See [`Xias::small_float`].
-pub trait SmallFloat<T>: Sized {
-    /// See [`Xias::small_float`].
-    fn small_float(self) -> T;
-}
-
-macro_rules! impl_small_float_unsigned {
-    ($($from:ty),*; $to:ty) => {
-        $(
-            impl SmallFloat<$to> for $from {
-                fn small_float(self) -> $to {
-                    debug_assert!({
-                        let float_size = <$to>::MANTISSA_DIGITS;
-                        let int_size = <$from>::BITS - self.leading_zeros();
-                        float_size >= int_size
-                    }, "{:?} cannot fit into {}", self, stringify!($to));
-
-                    self as $to
-                }
-            }
-        )*
-    };
-}
-
-impl_small_float_unsigned!(u8, u16, u32, u64, u128, usize; f32);
-impl_small_float_unsigned!(u8, u16, u32, u64, u128, usize; f64);
-
-macro_rules! impl_small_float_signed {
-    ($($from:ty),*; $to:ty) => {
-        $(
-            impl SmallFloat<$to> for $from {
-                fn small_float(self) -> $to {
-                    debug_assert!({
-                        let float_size = <$to>::MANTISSA_DIGITS;
-                        let int_size = if self == <$from>::min_value() {
-                            <$from>::BITS - 1
-                        } else {
-                            <$from>::BITS - self.leading_zeros()
-                        };
-                        float_size >= int_size
-                    }, "{:?} cannot fit into {}", self, stringify!($to));
-
-                    self as $to
-                }
-            }
-        )*
-    };
-}
-
-impl_small_float_signed!(i8, i16, i32, i64, i128, isize; f32);
-impl_small_float_signed!(i8, i16, i32, i64, i128, isize; f64);
-
-/// See [`Xias::trunc_int`].
-pub trait TruncInt<T>: Sized {
-    /// See [`Xias::trunc_int`].
-    fn trunc_int(self) -> T;
-}
-
-macro_rules! impl_trunc_int {
-    ($float:ty; $($int:ty),*) => {
-        $(
-            impl TruncInt<$int> for $float {
-                fn trunc_int(self) -> $int {
-                    debug_assert!(self.is_finite(), "Cannot convert a non-finite float ({:?}) to {}", self, stringify!($int));
-                    let float = self.trunc();
-                    debug_assert!(<$int>::MIN as $float <= float, "{:?} is too small to fit into {}", self, stringify!($int));
-                    debug_assert!(<$int>::MAX as $float >= float, "{:?} is too large to fit into {}", self, stringify!($int));
-                    float as $int
-                }
-            }
-        )*
-    }
-}
-
-impl_trunc_int! {
-    f32;
-    u8, u16, u32, u64, u128, usize,
-    i8, i16, i32, i64, i128, isize
-}
-impl_trunc_int! {
-    f64;
-    u8, u16, u32, u64, u128, usize,
-    i8, i16, i32, i64, i128, isize
-}
-
-#[cfg(all(test, debug_assertions))]
-mod tests {
-    use paste::paste;
-
-    use super::Xias;
-
-    // homosign tests
-
-    macro_rules! test_homosign {
-        ($signed:ty, $unsigned:ty) => {
-            paste! {
-                #[test]
-                fn [<test_homosign_zero_ $signed _ $unsigned>]() {
-                    let zero: $signed = 0;
-                    let actual = zero.homosign::<$unsigned>();
-
-                    let expect: $unsigned = 0;
-                    assert_eq!(expect, actual);
-                }
-
-                #[test]
-                fn [<test_homosign_zero_ $unsigned _ $signed>]() {
-                    let zero: $unsigned = 0;
-                    let actual = zero.homosign::<$signed>();
-
-                    let expect: $signed = 0;
-                    assert_eq!(expect, actual);
-                }
-
-                #[test]
-                fn [<test_homosign_max_ $signed _ $unsigned>]() {
-                    let max: $signed = <$signed>::MAX;
-                    let actual = max.homosign::<$unsigned>();
-
-                    let expect: $unsigned = <$unsigned>::MAX / 2;
-                    assert_eq!(expect, actual);
-                }
-
-                #[test]
-                fn [<test_homosign_max_ $unsigned _ $signed>]() {
-                    let max: $unsigned = <$unsigned>::MAX / 2;
-                    let actual = max.homosign::<$signed>();
-
-                    let expect = <$signed>::MAX;
-                    assert_eq!(expect, actual);
-                }
-
-                #[test]
-                #[should_panic(expected = "is not homogeneous over signs")]
-                fn [<test_homosign_panic_negative_ $signed _ $unsigned>]() {
-                    let value: $signed = -1;
-                    value.homosign::<$unsigned>();
-                }
-
-                #[test]
-                #[should_panic(expected = "is not homogeneous over signs")]
-                fn [<test_homosign_panic_overflow_ $signed _ $unsigned>]() {
-                    let value: $unsigned = <$unsigned>::MAX / 2 + 1;
-                    value.homosign::<$signed>();
-                }
-            }
-        };
-    }
-
-    test_homosign!(i8, u8);
-    test_homosign!(i16, u16);
-    test_homosign!(i32, u32);
-    test_homosign!(i64, u64);
-    test_homosign!(i128, u128);
-    test_homosign!(isize, usize);
-
-    // lossy_float tests
-
-    #[test]
-    fn test_lossy_float() {
-        assert_eq!(0f64.lossy_float::<f32>(), 0f32);
-        assert_eq!(f64::from(f32::MAX).lossy_float::<f32>(), f32::MAX);
-    }
-
-    #[test]
-    #[should_panic(expected = "will become infinite in")]
-    fn test_lossy_float_panic_overflow() {
-        let float = f64::from(f32::MAX) * 2.;
-        float.lossy_float::<f32>();
-    }
-
-    #[test]
-    #[should_panic(expected = "will become infinite in")]
-    fn test_lossy_float_panic_underflow() {
-        let float = f64::from(f32::MIN) * 2.;
-        float.lossy_float::<f32>();
-    }
-
-    // small_int tests
-
-    macro_rules! test_small_int_unsigned {
-        ($from:ty; $($to:ty),*) => {
-            paste! {
-                $(
-                    #[test]
-                    fn [<test_small_int_zero_ $from _ $to>]() {
-                        let zero: $from = 0;
-                        let actual = zero.small_int::<$to>();
-                        let expect: $to = 0;
-                        assert_eq!(expect, actual);
-                    }
-
-                    #[test]
-                    fn [<test_small_int_max_ $from _ $to>]() {
-                        let zero: $from = <$from>::from($to::MAX);
-                        let actual = zero.small_int::<$to>();
-                        let expect: $to = $to::MAX;
-                        assert_eq!(expect, actual);
-                    }
-
-                    #[test]
-                    #[should_panic(expected = "is too large to fit into")]
-                    fn [<test_small_int_panic_overflow_ $from _ $to>]() {
-                        let int = <$from>::from(<$to>::MAX) + 1;
-                        int.small_int::<$to>();
-                    }
-                )*
-            }
+macro_rules! pair_trait {
+    ($snake:ident $Pascal:ident {
+        $doc:literal, $prereq:literal;
+        $conversions:tt
+        |$validate_pat:ident| $validate_block:tt
+        |$convert_pat:ident| $convert_block:tt
+        remediations {
+            $($(#[doc = $remediate_doc:literal])* $remediate_name:ident: |$remediate_pat:ident| $remediate_block:tt)*
         }
-    }
+        $(special_trait_items $special_trait_items:ident;)?
+        $(special_impl_items $special_impl_items:ident;)?
+        $(before_monomorphize $before_monomorphize:tt)?
+    }) => {
+        #[doc = concat!("See [`Xias::checked_", stringify!($snake), "`]")]
+        pub trait $Pascal<T>: Sized {
+            $($special_trait_items!();)?
 
-    test_small_int_unsigned!(u16; u8);
-    test_small_int_unsigned!(u32; u16, u8);
-    test_small_int_unsigned!(u64; u32, u16, u8);
-    test_small_int_unsigned!(u128; u64, u32, u16, u8);
+            #[doc(hidden)]
+            fn validate(self) -> bool;
 
-    macro_rules! test_small_int_signed {
-        ($from:ty; $($to:ty),*) => {
-            test_small_int_unsigned!($from; $($to),*);
+            #[doc(hidden)]
+            fn convert(self) -> T;
 
             $(
+                pastey::paste! {
+                    #[doc(hidden)]
+                    fn [< remediation_ $remediate_name >](self) -> Self;
+                }
+            )*
+        }
 
-                paste! {
-                    #[test]
-                    #[should_panic(expected = "is too small to fit into")]
-                    fn [<test_small_int_panic_underflow_ $from _ $to>]() {
-                        let int = <$from>::from(<$to>::MIN) - 1;
-                        int.small_int::<$to>();
+        impl_conversions!(
+            $Pascal,
+            $validate_pat,
+            $validate_block,
+            $convert_pat,
+            $convert_block,
+            $conversions;
+            { $(($remediate_name, $remediate_pat, $remediate_block))* }
+            special_impl_items { $($special_impl_items)? }
+        );
+    };
+}
+
+macro_rules! impl_conversions {
+    (
+        $Pascal:ident,
+        $validate_pat:ident, $validate_block:tt,
+        $convert_pat:ident, $convert_block:tt,
+        {
+            $($source:ident -> ($($target:ident),* $(,)?);)*
+        };
+        $remediate:tt
+        special_impl_items $special_impl_items:tt
+    ) => {
+        $(
+            $(
+                impl_conversion!(
+                    $Pascal, $source, $target,
+                    $validate_pat, $validate_block,
+                    $convert_pat, $convert_block;
+                    $remediate
+                    special_impl_items $special_impl_items
+                );
+            )*
+        )*
+    }
+}
+
+macro_rules! impl_conversion {
+    (
+        $Pascal:ident, $source:ident, $target:ident,
+        $validate_pat:ident, $validate_block:tt,
+        $convert_pat:ident, $convert_block:tt;
+        {
+            $(($remediate_name:ident, $remediate_pat:ident, $remediate_block:tt))*
+        }
+        special_impl_items { $($special_impl_items:ident)? }
+    ) => {
+        impl $Pascal<$target> for $source {
+            $($special_impl_items!($source, $target);)?
+
+            fn validate(self) -> bool {
+                invoke_block!($source, $target, self, $validate_pat, $validate_block)
+            }
+
+            fn convert(self) -> $target {
+                invoke_block!($source, $target, self, $convert_pat, $convert_block)
+            }
+
+            $(
+                pastey::paste! {
+                    fn [< remediation_ $remediate_name >](self) -> Self {
+                        invoke_block!($source, $target, self, $remediate_pat, $remediate_block)
                     }
                 }
             )*
         }
+    };
+}
+
+macro_rules! invoke_block {
+    ($source:ident, $target:ident, { $($body:tt)* }) => {
+        invoke_block_pushdown! {
+            [$source, $target, nil]
+            { $($body)* } -> {}
+        }
+    };
+    ($source:ident, $target:ident, $recv:ident, $pat:ident, { $($body:tt)* }) => {
+        invoke_block_pushdown! {
+            [$source, $target, $recv]
+            { $($body)* } -> { let $pat = $recv; }
+        }
+    };
+}
+
+macro_rules! invoke_block_pushdown {
+    (
+        [$source:ident, $target:ident, $recv:ident]
+        {
+            @$let_const:tt $to:ident = @as_source($from:expr);
+            $($body:tt)*
+        } -> { $($accum:tt)* }
+    ) => {
+        invoke_block_pushdown_assign! {
+            [$source, $target, $recv]
+            { $($body)* } -> { $($accum)* }
+                + { $let_const $to: $source = ($from as $source) }
+        }
+    };
+    (
+        [$source:ident, $target:ident, $recv:ident]
+        {
+            @$let_const:tt $to:ident = @as_target($from:expr);
+            $($body:tt)*
+        } -> { $($accum:tt)* }
+    ) => {
+        invoke_block_pushdown_assign! {
+            [$source, $target, $recv]
+            { $($body)* } -> { $($accum)* }
+                + { $let_const $to: $target = ($from as $target) }
+        }
+    };
+    (
+        [$source:ident, $target:ident, $recv:ident]
+        {
+            @$let_const:tt $to:ident = @source_assoc_const($const_ident:ident $(: $ty:ty)?);
+            $($body:tt)*
+        } -> { $($accum:tt)* }
+    ) => {
+        invoke_block_pushdown_assign! {
+            [$source, $target, $recv]
+            { $($body)* } -> { $($accum)* }
+                + { $let_const $to: first_type!($($ty,)? $source,) = ($source::$const_ident) }
+        }
+    };
+    (
+        [$source:ident, $target:ident, $recv:ident]
+        {
+            @$let_const:tt $to:ident = @target_assoc_const($const_ident:ident $(: $ty:ty)?);
+            $($body:tt)*
+        } -> { $($accum:tt)* }
+    ) => {
+        invoke_block_pushdown_assign! {
+            [$source, $target, $recv]
+            { $($body)* } -> { $($accum)* }
+                + { $let_const $to: first_type!($($ty,)? $target,) = ($target::$const_ident) }
+        }
+    };
+    (
+        [$source:ident, $target:ident, $recv:ident]
+        {
+            @$let_const:tt $to:ident = @source_stringify;
+            $($body:tt)*
+        } -> { $($accum:tt)* }
+    ) => {
+        invoke_block_pushdown_assign! {
+            [$source, $target, $recv]
+            { $($body)* } -> { $($accum)* }
+                + { $let_const $to: &str = (stringify!($source)) }
+        }
+    };
+    (
+        [$source:ident, $target:ident, $recv:ident]
+        {
+            @$let_const:tt $to:ident = @target_stringify;
+            $($body:tt)*
+        } -> { $($accum:tt)* }
+    ) => {
+        invoke_block_pushdown_assign! {
+            [$source, $target, $recv]
+            { $($body)* } -> { $($accum)* }
+                + { $let_const $to: &str = (stringify!($target)) }
+        }
+    };
+    (
+        [$source:ident, $target:ident, $recv:ident]
+        { $($body:tt)* } -> { $($accum:tt)* }
+    ) => {
+        {
+            $($accum)* $($body)*
+        }
     }
+}
 
-    test_small_int_signed!(i16; i8);
-    test_small_int_signed!(i32; i16, i8);
-    test_small_int_signed!(i64; i32, i16, i8);
-    test_small_int_signed!(i128; i64, i32, i16, i8);
+macro_rules! first_type {
+    ($first:ty, $($rest:ty,)*) => {
+        $first
+    };
+}
 
-    // small_float tests
+macro_rules! invoke_block_pushdown_assign {
+    (
+        [$source:ident, $target:ident, $recv:ident]
+        { $($body:tt)* } -> { $($accum:tt)* } + { let $to:ident: $ty:ty = $from:tt }
+    ) => {
+        invoke_block_pushdown! {
+            [$source, $target, $recv]
+            { $($body)* } -> {
+                $($accum)*
+                let $to: $ty = $from;
+            }
+        }
+    };
+    (
+        [$source:ident, $target:ident, $recv:ident]
+        { $($body:tt)* } -> { $($accum:tt)* } + { const $to:ident: $ty:ty = $from:tt }
+    ) => {
+        invoke_block_pushdown! {
+            [$source, $target, $recv]
+            { $($body)* } -> {
+                $($accum)*
+                const $to: $ty = $from;
+            }
+        }
+    };
+}
 
-    macro_rules! test_small_float {
-        ($float:ty; $($int:ty),*) => {
-            paste! {
-                $(
-                    #[test]
-                    fn [<test_small_float_zero_ $int _ $float>]() {
-                        let zero: $int = 0;
-                        let expect = zero.small_float::<$float>();
-                        let actual: $float = 0.;
-                        assert_eq!(expect, actual);
-                    }
+macro_rules! impl_xias {
+    ($($ty:ident)*) => {
+        $(
+            impl Xias for $ty {}
+        )*
+    };
+}
 
-                    #[test]
-                    fn [<test_small_float_max_ $int _ $float>]() {
-                        let mut num: $int = 0;
-                        let bits = std::cmp::min(<$float>::MANTISSA_DIGITS, <$int>::BITS);
-                        for i in 0..bits {
-                            num |= 1 << i;
-                        }
+macro_rules! widen_static_assert_special_trait_items {
+    () => {
+        const SOURCE_BITS: u32;
+        const TARGET_BITS: u32;
+    };
+}
 
-                        num.small_float::<$float>();
-                    }
-                )*
+macro_rules! widen_static_assert_special_impl_items {
+    ($source:ident, $target:ident) => {
+        const SOURCE_BITS: u32 = $source::BITS;
+        const TARGET_BITS: u32 = $target::BITS;
+    };
+}
+
+define! {
+    widen Widen {
+        "Widen an integer losslessly.",
+        "Infallible.";
+        {
+            u8 -> (
+                u8, u16, u32, u64, u128, usize,
+                i16, i32, i64, i128, isize,
+            );
+            u16 -> (
+                u16, u32, u64, u128, usize,
+                i32, i64, i128, isize,
+            );
+            u32 -> (u32, u64, u128, i64, i128);
+            u64 -> (u64, u128, i128);
+            u128 -> (u128);
+            i8 -> (
+                i16, i32, i64, i128, isize,
+            );
+            i16 -> (
+                i32, i64, i128, isize,
+            );
+            i32 -> (i32, i64, i128);
+            i64 -> (i64, i128);
+            i128 -> (i128);
+        }
+        |_i| { true }
+        |i| { @let v = @as_target(i); v }
+        remediations {}
+    }
+    non_negative NonNegative {
+        "Convert a signed integer into an unsigned integer, assuming it is unsigned.",
+        "The number must be non-negative.";
+        {
+            i8 -> (u8, u16, u32, u64, u128, usize);
+            i16 -> (u16, u32, u64, u128, usize);
+            i32 -> (u32, u64, u128);
+            i64 -> (u64, u128);
+        }
+        |i| { i >= 0 }
+        |i| { @let v = @as_target(i); v }
+        remediations {
+            /// Clamps the number to zero if it is negative.
+            non_negative_or_clamped: |i| {
+                if i < 0 { 0 } else { i }
             }
         }
     }
-
-    test_small_float! {
-        f32;
-        u8, u16, u32, u64, u128, usize,
-        i8, i16, i32, i64, i128, isize
-    }
-    test_small_float! {
-        f64;
-        u8, u16, u32, u64, u128, usize,
-        i8, i16, i32, i64, i128, isize
-    }
-
-    macro_rules! test_small_float_panic_overflow {
-        ($int:ty, $float:ty) => {
-            paste! {
-                #[test]
-                #[should_panic(expected = "cannot fit into")]
-                fn [<test_small_float_panic_overflow_ $int _ $float>]() {
-                    <$int>::MAX.small_float::<$float>();
+    narrow Narrow {
+        "Convert an integer to a smaller type with the same sign, assuming the actual value is small enough to fit.",
+        "The number must fit in the smaller type.";
+        {
+            u128 -> (u64, u32, u16, u8, usize);
+            u64 -> (u32, u16, u8, usize);
+            u32 -> (u16, u8, usize);
+        }
+        |i| {
+            @const TARGET_MAX = @target_assoc_const(MAX);
+            @const SOURCE_MAX = @as_source(TARGET_MAX);
+            #[allow(clippy::absurd_extreme_comparisons, reason = "usize is conditionally impossible")]
+            {
+                i <= SOURCE_MAX
+            }
+        }
+        |i| {
+            @let v = @as_target(i);
+            v
+        }
+        remediations {
+            /// Clamps the number to the range if it overflows.
+            narrow_or_clamped: |i| {
+                @const TARGET_MAX = @target_assoc_const(MAX);
+                @const SOURCE_MAX = @as_source(TARGET_MAX);
+                #[allow(clippy::absurd_extreme_comparisons, reason = "usize is conditionally impossible")]
+                {
+                    if i > SOURCE_MAX { SOURCE_MAX } else { i }
                 }
             }
-        };
-    }
-
-    test_small_float_panic_overflow!(u32, f32);
-    test_small_float_panic_overflow!(i32, f32);
-    test_small_float_panic_overflow!(u64, f64);
-    test_small_float_panic_overflow!(i64, f64);
-
-    macro_rules! test_small_float_panic_underflow {
-        ($int:ty, $float:ty) => {
-            paste! {
-                #[test]
-                #[should_panic(expected = "cannot fit into")]
-                fn [<test_small_float_panic_underflow_ $int _ $float>]() {
-                    <$int>::MIN.small_float::<$float>();
-                }
-            }
-        };
-    }
-
-    test_small_float_panic_underflow!(i32, f32);
-    test_small_float_panic_underflow!(i64, f64);
-
-    macro_rules! test_trunc_int {
-        ($float:ty; $($int:ty),*) => {
-            paste! {
-                $(
-                    #[test]
-                    fn [<test_trunc_int_ $float _ $int>]() {
-                        let float = 1.5;
-                        let expect: $int = 1;
-                        let actual = float.trunc_int::<$int>();
-                        assert_eq!(expect, actual);
-                    }
-
-                    #[test]
-                    #[should_panic(expected = "Cannot convert a non-finite float (inf) to")]
-                    fn [<test_trunc_int_panic_positive_infinity_ $float _ $int>]() {
-                        <$float>::INFINITY.trunc_int::<$int>();
-                    }
-
-                    #[test]
-                    #[should_panic(expected = "Cannot convert a non-finite float (-inf) to")]
-                    fn [<test_trunc_int_panic_negative_infinity_ $float _ $int>]() {
-                        <$float>::NEG_INFINITY.trunc_int::<$int>();
-                    }
-
-                    #[test]
-                    #[should_panic(expected = "Cannot convert a non-finite float (NaN) to")]
-                    fn [<test_trunc_int_panic_nan_ $float _ $int>]() {
-                        <$float>::NAN.trunc_int::<$int>();
-                    }
-                )*
+            /// Wraps the number to the range, preserving the least significant bits.
+            narrow_or_wrap: |i| {
+                // rely on the `@as_target` conversion directly
+                i
             }
         }
     }
+    widen_static_assert WidenStaticAssert {
+        "Convert an integer to an equal-sized or wider type, asserting at compile time that the conversion must be lossless.",
+        "Infallible at runtime. Fails at compile time if the target architecture has a wider source type.";
+        {
+            usize -> (u16, u32, u64, i128);
+            u16 -> (usize);
+            u32 -> (usize);
+            u64 -> (usize);
 
-    test_trunc_int! {
-        f32;
-        u8, u16, u32, u64, u128, usize,
-        i8, i16, i32, i64, i128
-    }
-    test_trunc_int! {
-        f64;
-        u8, u16, u32, u64, u128, usize,
-        i8, i16, i32, i64, i128
-    }
-
-    macro_rules! test_trunc_int_panic_overflow {
-        ($float:ty; $($int:ty),*) => {
-            paste! {
-                $(
-                    #[test]
-                    #[should_panic(expected = "is too large to fit into")]
-                    fn [<test_trunc_int_panic_overflow_ $float _ $int>]() {
-                        let float = <$int>::MAX as $float * 2.;
-                        float.trunc_int::<$int>();
-                    }
-                )*
-            }
+            isize -> (i16, i32, i64, i128);
+            i16 -> (isize);
+            i32 -> (isize);
+            i64 -> (isize);
+        }
+        |_i| { true }
+        |i| {
+            @let v = @as_target(i);
+            v
+        }
+        remediations {}
+        special_trait_items widen_static_assert_special_trait_items;
+        special_impl_items widen_static_assert_special_impl_items;
+        before_monomorphize {
+            @let source_bits = @source_assoc_const(SOURCE_BITS: u32);
+            @let target_bits = @source_assoc_const(TARGET_BITS: u32);
+            assert!(source_bits <= target_bits, "Cannot widen integer type infallibly on this target architecture");
         }
     }
-
-    test_trunc_int_panic_overflow! {
-        f32;
-        u8, u16, u32, u64, usize,
-        i8, i16, i32, i64, isize
-    }
-    test_trunc_int_panic_overflow! {
-        f64;
-        u8, u16, u32, u64, u128, usize,
-        i8, i16, i32, i64, i128, isize
+    widen_float WidenFloat {
+        "Convert an integer losslessly to a float with a mantissa wider than the integer itself.",
+        "Infallible.";
+        {
+            u8 -> (f32, f64);
+            u16 -> (f32, f64);
+            u32 -> (f64);
+            i8 -> (f32, f64);
+            i16 -> (f32, f64);
+            i32 -> (f64);
+        }
+        |_i| { true }
+        |i| {
+            @let v = @as_target(i);
+            v
+        }
+        remediations {}
     }
 }
