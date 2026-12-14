@@ -1,9 +1,11 @@
 //! Explicit numeric type conversions.
 
-#![no_std]
+#![cfg_attr(not(feature = "std"), no_std)]
 
 use core::any::type_name;
 use core::fmt;
+use core::mem::size_of;
+use core::num::FpCategory;
 
 macro_rules! define {
     (
@@ -31,7 +33,7 @@ macro_rules! method_sigs {
         |$validate_pat:ident| $validate_block:tt
         |$convert_pat:ident| $convert_block:tt
         remediations {
-            $($(#[doc = $remediate_doc:literal])* $remediate_name:ident: |$remediate_pat:ident| $remediate_block:tt)*
+            $($(#[$remediate_meta:meta])* $remediate_name:ident: |$remediate_pat:ident| $remediate_block:tt)*
         }
         $(special_trait_items $special_trait_items:ident;)?
         $(special_impl_items $special_impl_items:ident;)?
@@ -103,7 +105,7 @@ macro_rules! method_sigs {
 
             $(remediate_sig!(
                 $Pascal, $remediate_name,
-                $doc, ($($remediate_doc)*),
+                $doc, ($(($remediate_meta))*),
                 $remediate_pat, $remediate_block
             );)*
         }
@@ -111,9 +113,9 @@ macro_rules! method_sigs {
 }
 
 macro_rules! remediate_sig {
-    ($Pascal:ident, $name:ident, $base_doc:literal, ($($docs:literal)*), $pat:ident, $block:tt) => {
+    ($Pascal:ident, $name:ident, $base_doc:literal, ($(($meta:meta))*), $pat:ident, $block:tt) => {
         #[doc = $base_doc]
-        $(#[doc = $docs])*
+        $(#[$meta])*
         fn $name<T>(self) -> T
         where
             Self: $Pascal<T>,
@@ -136,7 +138,7 @@ macro_rules! pair_trait {
         |$validate_pat:ident| $validate_block:tt
         |$convert_pat:ident| $convert_block:tt
         remediations {
-            $($(#[doc = $remediate_doc:literal])* $remediate_name:ident: |$remediate_pat:ident| $remediate_block:tt)*
+            $($(#[$remediate_meta:meta])* $remediate_name:ident: |$remediate_pat:ident| $remediate_block:tt)*
         }
         $(special_trait_items $special_trait_items:ident;)?
         $(special_impl_items $special_impl_items:ident;)?
@@ -155,6 +157,7 @@ macro_rules! pair_trait {
             $(
                 pastey::paste! {
                     #[doc(hidden)]
+                    $(#[$remediate_meta])*
                     fn [< remediation_ $remediate_name >](self) -> Self;
                 }
             )*
@@ -167,7 +170,7 @@ macro_rules! pair_trait {
             $convert_pat,
             $convert_block,
             $conversions;
-            { $(($remediate_name, $remediate_pat, $remediate_block))* }
+            { $(($remediate_name, $remediate_pat, $remediate_block, ($(($remediate_meta))*)))* }
             special_impl_items { $($special_impl_items)? }
         );
     };
@@ -204,7 +207,12 @@ macro_rules! impl_conversion {
         $validate_pat:ident, $validate_block:tt,
         $convert_pat:ident, $convert_block:tt;
         {
-            $(($remediate_name:ident, $remediate_pat:ident, $remediate_block:tt))*
+            $((
+                $remediate_name:ident,
+                $remediate_pat:ident,
+                $remediate_block:tt,
+                ($(($remediate_meta:meta))*)
+            ))*
         }
         special_impl_items { $($special_impl_items:ident)? }
     ) => {
@@ -221,6 +229,7 @@ macro_rules! impl_conversion {
 
             $(
                 pastey::paste! {
+                    $(#[$remediate_meta])*
                     fn [< remediation_ $remediate_name >](self) -> Self {
                         invoke_block!($source, $target, self, $remediate_pat, $remediate_block)
                     }
@@ -322,6 +331,32 @@ macro_rules! invoke_block_pushdown {
             [$source, $target, $recv]
             { $($body)* } -> { $($accum)* }
                 + { $let_const $to: &str = (stringify!($target)) }
+        }
+    };
+    (
+        [$source:ident, $target:ident, $recv:ident]
+        {
+            @$let_const:tt $to:ident = @source_size_bytes;
+            $($body:tt)*
+        } -> { $($accum:tt)* }
+    ) => {
+        invoke_block_pushdown_assign! {
+            [$source, $target, $recv]
+            { $($body)* } -> { $($accum)* }
+                + { $let_const $to: usize = (size_of::<$source>()) }
+        }
+    };
+    (
+        [$source:ident, $target:ident, $recv:ident]
+        {
+            @$let_const:tt $to:ident = @target_size_bytes;
+            $($body:tt)*
+        } -> { $($accum:tt)* }
+    ) => {
+        invoke_block_pushdown_assign! {
+            [$source, $target, $recv]
+            { $($body)* } -> { $($accum)* }
+                + { $let_const $to: usize = (size_of::<$target>()) }
         }
     };
     (
@@ -520,4 +555,185 @@ define! {
         }
         remediations {}
     }
+    exact_float ExactFloat {
+        "Converts an integer to a float, assuming it can be exactly represented in the mantissa.",
+        "The integer must be strictly less than `1 << MANTISSA_DIGITS` of the target float. \
+        Large integers that can be represented precisely are currently not allowed for \
+        implementation simplicity, but may be changed to be allowed in the future.";
+        {
+            u32 -> (f32);
+            u64 -> (f32, f64);
+            u128 -> (f32, f64);
+            usize -> (f32, f64);
+            i32 -> (f32);
+            i64 -> (f32, f64);
+            i128 -> (f32, f64);
+            isize -> (f32, f64);
+        }
+        |i| {
+            @const SOURCE_BITS = @source_assoc_const(BITS: u32);
+            @const MANTISSA_DIGITS = @target_assoc_const(MANTISSA_DIGITS: u32);
+
+            if SOURCE_BITS < MANTISSA_DIGITS {
+                // the entire integer is within mantissa range.
+                true
+            } else {
+                let shifted = i >> MANTISSA_DIGITS;
+                // If i is positive, any bits that make `i` greater than what can be represented in
+                // the mantissa would result in a remnant bit that cannot be shifted.
+                // It is impossible for the result to be all ones if i was positive
+                // since at least the first MANTISSA_DIGITS bits must be zero.
+                //
+                // If source is signed and i is negative,
+                // any number less than what can be reprsented in the mantissa
+                // would require a zero bit in those more significant than MANTISSA_DIGITS,
+                // so `shifted` would have a zero bit.
+                // Otherwise all bits will remain as 1.
+                shifted == 0 || shifted == !0
+            }
+        }
+        |i| {
+            @let v = @as_target(i);
+            v
+        }
+        remediations {
+            /// Converts an integer to a float, potentially losing precision to a greater value.
+            lossy_float: |i| {
+                // rely on the `@as_target` conversion directly
+                i
+            }
+        }
+    }
+    exact_int ExactInt {
+        "Converts a float to an integer, assuming it has an exact integer value.",
+        "The float must represent an integer value within the range of the target type.";
+        {
+            f32 -> (
+                u8, u16, u32, u64, u128, usize,
+                i8, i16, i32, i64, i128, isize,
+            );
+            f64 -> (
+                u8, u16, u32, u64, u128, usize,
+                i8, i16, i32, i64, i128, isize,
+            );
+        }
+        |f| {
+            @const MANTISSA_DIGITS = @source_assoc_const(MANTISSA_DIGITS: u32);
+            @const TARGET_BITS = @target_assoc_const(BITS: u32);
+            @const SOURCE_BYTES = @source_size_bytes;
+            @const TARGET_MIN = @target_assoc_const(MIN);
+            const MANTISSA_BITS: u32 = MANTISSA_DIGITS - 1;
+            const EXPONENT_BIAS: u16 = (1 << ((SOURCE_BYTES as u32) * 8 - MANTISSA_BITS - 2)) - 1;
+            // downcast bits cosntants to u16 for convenient comparison
+            const MANTISSA_BITS_U16: u16 = {
+                assert!(MANTISSA_BITS <= u16::MAX as u32);
+                MANTISSA_BITS as u16
+            };
+            const TARGET_BITS_U16: u16 = {
+                assert!(SOURCE_BYTES * 8 <= u16::MAX as usize);
+                assert!(TARGET_BITS <= u16::MAX as u32);
+                TARGET_BITS as u16
+            };
+
+            // Float layout (msb to lsb): sign, exponent, mantissa (MANTISSA_DIGITS - 1)
+            let bits = f.to_bits();
+            let mantissa = bits & ((1 << MANTISSA_BITS) - 1);
+            // `<< 1 >> 1` to zero the sign bit, then right-shift to remove the mantissa.
+            // The result is the real exponent + bias.
+            // To stick to unsigned numbers, we aren't going to subtract it for now.
+            let exponent_plus_bias = bits << 1 >> 1 >> MANTISSA_BITS;
+
+            let within_float = match f.classify() {
+                FpCategory::Nan | FpCategory::Infinite => false,
+                FpCategory::Zero | FpCategory::Subnormal => true,
+                FpCategory::Normal => {
+                    if TARGET_MIN == 0 {
+                        // unsigned target
+
+                        // For source f32 f with exponent n and mantissa 0<=m<2^23,
+                        // f can be represented as 2^n + 2^{n-23} * m < 2^n + 2^n = 2^{n+1}.
+                        // Thus n < k is the necessary and sufficient condition to test
+                        // whether f can fit in an unsigned integer of k bits
+                        // for unsigned target and positive source.
+
+                        f >= 0.0 && exponent_plus_bias < (EXPONENT_BIAS + TARGET_BITS_U16).into()
+                    } else {
+                        // signed target
+
+                        // For signed target, we consider `n < k - 1` for positive source,
+                        // but additionally allow n == k-1 && m == 0 for negative source.
+                        let negatable_range = exponent_plus_bias < (EXPONENT_BIAS + TARGET_BITS_U16 - 1).into();
+                        let exactly_min = f < 0.0 && exponent_plus_bias == (EXPONENT_BIAS + TARGET_BITS_U16 - 1).into() && mantissa == 0;
+                        negatable_range || exactly_min
+                    }
+                },
+            };
+
+            let is_integer = match f.classify() {
+                FpCategory::Zero => true,
+                FpCategory::Nan | FpCategory::Infinite  | FpCategory::Subnormal => false,
+                FpCategory::Normal => {
+                    // For source f32 f with exponent n and mantissa 0<=m<2^23,
+                    // f = 0b1.[m] * 2^n = 1 [ first n bits of m ] . [remaining bits of m ].
+                    // To test if f is an integer:
+                    let typed_bias = EXPONENT_BIAS.into();
+                    if exponent_plus_bias < typed_bias {
+                        // Necessary condition: n >= 0 implies
+                        // the implicit bit would be in the fraction part.
+                        false
+                    } else {
+                        // exponent_plus_bias >= EXPONENT_BIAS as checked above
+                        let exponent = exponent_plus_bias - typed_bias;
+                        let typed_mantissa_bits = MANTISSA_BITS_U16.into();
+                        if exponent >= typed_mantissa_bits {
+                            // Sufficient condition: n >= 23 implies
+                            // the entire mantissa is in the integer part.
+                            true
+                        } else {
+                            // The first n bits of m are in the integer part, remaining are fractional.
+                            // The fractional part must all be zero bits.
+
+                            // exponent_plus_bias >= EXPONENT_BIAS as checked above
+                            let fractional_bits = typed_mantissa_bits - exponent;
+                            let fractional = mantissa & ((1 << fractional_bits) - 1);
+                            fractional == 0
+                        }
+                    }
+                }
+            };
+
+            within_float && is_integer
+        }
+        |f| {
+            @let v = @as_target(f);
+            v
+        }
+        remediations {
+            /// Converts a float to an integer, truncating the fractional part
+            /// and clamping to the integer range. Converts NaN to zero.
+            clamping_trunc_int: |v| {
+                // rely on the `@as_target` conversion directly
+                v
+            }
+
+            /// Converts a float to an integer, rounding towards negative infinity
+            /// and clamping to the integer range. Converts NaN to zero.
+            #[cfg(feature = "std")]
+            clamping_floor_int: |v| {
+                // rely on the `@as_target` conversion directly
+                v.floor()
+            }
+
+            /// Converts a float to an integer, rounding towards the nearest integer
+            /// and clamping to the integer range. Converts NaN to zero.
+            #[cfg(feature = "std")]
+            clamping_round_int: |v| {
+                // rely on the `@as_target` conversion directly
+                v.round()
+            }
+        }
+    }
 }
+
+#[cfg(test)]
+mod tests;
