@@ -1,6 +1,6 @@
 [package]
 name = "xias"
-version = "0.4.0-alpha.2"
+version = "0.4.0-alpha.3"
 authors = ["SOFe <sofe2038@gmail.com>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -12,5 +12,5 @@ description = "Explicit numeric type conversions"
 pastey = "0.2.3"
 
 [features]
-default = ["std"]
+default = []
 std = []

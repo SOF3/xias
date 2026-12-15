@@ -1,4 +1,13 @@
-//! Explicit numeric type conversions.
+//! E**x**plicit-**i**ntention **as** numeric conversions.
+//!
+//! xias provides explicitly named alternatives for these scenarios:
+//! - `number.checked_*` to *check* your value assumptions and get an `Option`
+//! - `number.strict_*` to *panic* if the assumptions fail
+//! - or simply `number.*` to `debug_assert` assumptions only and YOLO in release
+//! - Addition functions like `.non_negative_or_wrap`, `.clamped_floor_int`, etc for infallible behavior
+//!
+//! # Conversion table
+#![doc = include_str!("../conversion-matrix.md")]
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -425,43 +434,67 @@ macro_rules! widen_static_assert_special_impl_items {
 }
 
 define! {
+    identity Identity {
+        "Identity function, for completeness only.",
+        "Infallible.";
+        {
+            u8 -> (u8);
+            u16 -> (u16);
+            u32 -> (u32);
+            u64 -> (u64);
+            u128 -> (u128);
+            usize -> (usize);
+            i8 -> (i8);
+            i16 -> (i16);
+            i32 -> (i32);
+            i64 -> (i64);
+            i128 -> (i128);
+            isize -> (isize);
+            f32 -> (f32);
+            f64 -> (f64);
+        }
+        |_i| { true }
+        |i| { @let v = @as_target(i); v }
+        remediations {}
+    }
     widen Widen {
         "Widen an integer losslessly.",
         "Infallible.";
         {
             u8 -> (
-                u8, u16, u32, u64, u128, usize,
+                u16, u32, u64, u128, usize,
                 i16, i32, i64, i128, isize,
             );
             u16 -> (
-                u16, u32, u64, u128, usize,
+                u32, u64, u128, usize,
                 i32, i64, i128, isize,
             );
-            u32 -> (u32, u64, u128, i64, i128);
-            u64 -> (u64, u128, i128);
-            u128 -> (u128);
+            u32 -> (u64, u128, i64, i128);
+            u64 -> (u128, i128);
             i8 -> (
                 i16, i32, i64, i128, isize,
             );
             i16 -> (
                 i32, i64, i128, isize,
             );
-            i32 -> (i32, i64, i128);
-            i64 -> (i64, i128);
-            i128 -> (i128);
+            i32 -> (i64, i128);
+            i64 -> (i128);
+            f32 -> (f64);
         }
         |_i| { true }
         |i| { @let v = @as_target(i); v }
         remediations {}
     }
     non_negative NonNegative {
-        "Convert a signed integer into an unsigned integer, assuming it is unsigned.",
+        "Convert a signed integer into an unsigned integer of the same or wider type, assuming it is unsigned.",
         "The number must be non-negative.";
         {
             i8 -> (u8, u16, u32, u64, u128, usize);
             i16 -> (u16, u32, u64, u128, usize);
             i32 -> (u32, u64, u128);
             i64 -> (u64, u128);
+            i128 -> (u128);
+            isize -> (usize);
         }
         |i| { i >= 0 }
         |i| { @let v = @as_target(i); v }
@@ -476,16 +509,23 @@ define! {
         "Convert an integer to a smaller type with the same sign, assuming the actual value is small enough to fit.",
         "The number must fit in the smaller type.";
         {
-            u128 -> (u64, u32, u16, u8, usize);
-            u64 -> (u32, u16, u8, usize);
-            u32 -> (u16, u8, usize);
+            u128 -> (u64, u32, u16, u8, usize, i128, i64, i32, i16, i8, isize);
+            u64 -> (u32, u16, u8, usize, i64, i32, i16, i8, isize);
+            u32 -> (u16, u8, usize, i32, i16, i8, isize);
+            u16 -> (u8, usize, i16, i8, isize);
+            usize -> (u64, u32, u16, u8, i8, isize);
+            i128 -> (i64, i32, i16, i8, isize);
+            i64 -> (i32, i16, i8, isize);
+            i32 -> (i16, i8, isize);
+            i16 -> (i8, isize);
+            isize -> (i64, i32, i16, i8);
         }
         |i| {
             @const TARGET_MAX = @target_assoc_const(MAX);
-            @const SOURCE_MAX = @as_source(TARGET_MAX);
+            @const TARGET_MAX_AS_SOURCE = @as_source(TARGET_MAX);
             #[allow(clippy::absurd_extreme_comparisons, reason = "usize is conditionally impossible")]
             {
-                i <= SOURCE_MAX
+                i <= TARGET_MAX_AS_SOURCE
             }
         }
         |i| {
