@@ -512,12 +512,12 @@ define! {
             u128 -> (u64, u32, u16, u8, usize, i128, i64, i32, i16, i8, isize);
             u64 -> (u32, u16, u8, usize, i64, i32, i16, i8, isize);
             u32 -> (u16, u8, usize, i32, i16, i8, isize);
-            u16 -> (u8, usize, i16, i8, isize);
+            u16 -> (u8, i16, i8, isize);
             usize -> (u64, u32, u16, u8, i8, isize);
             i128 -> (i64, i32, i16, i8, isize);
             i64 -> (i32, i16, i8, isize);
             i32 -> (i16, i8, isize);
-            i16 -> (i8, isize);
+            i16 -> (i8);
             isize -> (i64, i32, i16, i8);
         }
         |i| {
